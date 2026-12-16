@@ -3,7 +3,6 @@
 
 PyQt5>=5.15.0
 numpy>=1.21.0
-Pillow>=9.0.0
 
 # 可选: 打包为单文件 .exe 时安装
 # pyinstaller>=5.13.0

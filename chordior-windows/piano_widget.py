@@ -1,58 +1,58 @@
-"""
-Piano Widget - 纯原生 QWidget 现代拟真触感 48 键专业大钢琴键盘
-支持 4 个八度 (C2 ~ B5)、【和弦组成音】与【调式组成音】双层集合立体光感融合渲染体系、声部平滑诱导与主和弦最低基准。
-"""
-
+"""Four-octave piano, with absolute-pitch selection shared with the fretboard."""
 from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen
-from PyQt5.QtWidgets import QWidget
-from theory_engine import NOTE_NAMES, normalize_note_name, note_name_to_pitch_class
+from PyQt5.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
+from PyQt5.QtWidgets import QSizePolicy, QWidget
+
 from audio_synth import notes_to_piano_indices
+from notation import SHARPS, octave
+from styles import alpha, animate, contrast, font, mix, theme, transition
+from theory_engine import NOTE_NAMES
 
 
 DEFAULT_COLOR_SCHEME = {
-    'preset_name': 'Pure White & Electric Blue',
-    'white_chord_color': '#38bdf8',
-    'black_chord_color': '#ffffff',
-    'scale_color': '#0ea5e9',
-    'both_accent_color': '#f59e0b'
+    "white_chord_color": "#80E2C2", "black_chord_color": "#94EACF",
+    "scale_color": "#259580", "both_accent_color": "#116C62",
 }
 
 
 class ZoomablePianoView(QWidget):
-    """
-    拟真触感 48 键大钢琴 (4 个完整八度, C2 ~ B5, 28 白键 + 20 黑键)
-    支持触控/点击交互、和弦音明亮发光、调式音阶弱光提示、双集合重叠高亮微轮廓与自定义色彩方案。
-    """
-
     notes_changed = pyqtSignal()
     key_pressed = pyqtSignal(int)
+    pitch_hovered = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(800, 145)
-        self.setFixedHeight(160)
-
-        # 高亮调色盘配置
-        self.color_scheme = dict(DEFAULT_COLOR_SCHEME)
-
-        # 48 键配置 (C2 ~ B5, 4 个完整八度)
-        self.num_white_keys = 28
-        self.white_note_offsets = [0, 2, 4, 5, 7, 9, 11]
-        self.black_note_offsets = [1, 3, 6, 8, 10]
-        self.black_positions = [0, 1, 3, 4, 5]
-
-        # 1. 和弦组成音状态 (0~47 琴键布尔列表)
-        self.active_keys = [False] * 48
-
-        # 2. 调式组成音状态 (0~11 pitch class set)
-        self.scale_pitch_classes = set()
-
-        self.hover_key = -1
-        self.is_mouse_down = False
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(500, 98)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("钢琴，C2 至 B5")
+        self.setAccessibleDescription("左右移动半音，上下移动八度，回车选音。")
         self.setMouseTracking(True)
-
+        self.setCursor(Qt.PointingHandCursor)
+        self.color_scheme = dict(DEFAULT_COLOR_SCHEME)
+        self.num_white_keys = 28
+        self.white_note_offsets = (0, 2, 4, 5, 7, 9, 11)
+        self.black_note_offsets = (1, 3, 6, 8, 10)
+        self.black_positions = (0, 1, 3, 4, 5)
+        self.scale_pitch_classes = set()
+        self.note_names = SHARPS
+        self.hover_key = self.linked_pitch = -1
+        self.cursor_key = 24
+        self.keyboard_navigation = False
+        self._rects = None
         self._build_key_geometry()
+        self.active_keys = [False] * 48
+        # E4 + 20/21 frets are C6 and C#6. Do not collapse them onto B5.
+        self.extra_indices = set()
+        self.input_indices = ()
+        self._input_keys = set()
+        self._attacks = set()
+        self._strength = 0.
+        self.sounding, self.pressure = (), 0.
+        self._animation = transition(self, self._on_frame)
+
+    def sizeHint(self):
+        return QSize(880, 186)
 
     def set_color_scheme(self, scheme):
         if scheme:
@@ -60,284 +60,222 @@ class ZoomablePianoView(QWidget):
             self.update()
 
     def _build_key_geometry(self):
-        """构建 48 键的乐理与绝对音高映射表 (C2 ~ B5)"""
-        self.key_info = []
-        for octave in range(4):
-            base_pitch = octave * 12
-            for i, name in enumerate(NOTE_NAMES):
-                abs_idx = base_pitch + i
-                is_black = ('#' in name or '/' in name)
-                self.key_info.append({
-                    'index': abs_idx,
-                    'name': name.split('/')[0],
-                    'full_name': name,
-                    'pitch_class': i,
-                    'octave': octave + 2,  # C2, C3, C4, C5
-                    'is_black': is_black
-                })
+        self.key_info = [
+            dict(index=i, name=NOTE_NAMES[i % 12].split("/")[0], full_name=NOTE_NAMES[i % 12],
+                 pitch_class=i % 12, octave=i // 12 + 2, is_black=i % 12 in self.black_note_offsets)
+            for i in range(48)
+        ]
 
-    def set_scale_pitch_classes(self, pitch_classes):
-        """设置当前调式组成音集合"""
-        self.scale_pitch_classes = set(pitch_classes) if pitch_classes else set()
+    def set_scale_pitch_classes(self, pitch_classes, names=SHARPS):
+        self.note_names = names
+        self.scale_pitch_classes = set(pitch_classes or ())
         self.update()
 
-    def set_active_notes(self, notes, scale_root=None, strategy="Voice-Leading Compact", previous_indices=None, step_count=0, contraction_interval=4):
-        """
-        设置当前和弦组成音，根据声部连接策略进行声部排列。
-        """
-        self.active_keys = [False] * 48
-        if not notes:
-            self.update()
-            self.notes_changed.emit()
-            return
+    def set_active_notes(self, notes, scale_root=None, strategy="Voice-Leading Compact",
+                         previous_indices=None, step_count=0, contraction_interval=4):
+        indices = notes_to_piano_indices(notes, scale_root=scale_root, strategy=strategy,
+                                         previous_indices=previous_indices, step_count=step_count,
+                                         contraction_interval=contraction_interval)
+        self.set_active_indices(indices)
 
-        indices = notes_to_piano_indices(
-            notes,
-            scale_root=scale_root,
-            strategy=strategy,
-            previous_indices=previous_indices,
-            step_count=step_count,
-            contraction_interval=contraction_interval
-        )
-        for idx in indices:
-            if 0 <= idx < 48:
-                self.active_keys[idx] = True
-
-        self.update()
-        self.notes_changed.emit()
+    def selected_indices(self):
+        return [i for i, on in enumerate(self.active_keys) if on] + sorted(self.extra_indices)
 
     def get_active_indices(self):
-        return [i for i, v in enumerate(self.active_keys) if v]
+        return list(self.input_indices) if self.input_indices else self.selected_indices()
+
+    def set_input_indices(self, indices):
+        """Keep concert pitches for analysis and temporarily light the visible octave."""
+        self.input_indices = tuple(sorted(indices))
+        self._input_keys = {i if 0 <= i < 48 else i % 12 + (36 if i > 47 else 0)
+                            for i in self.input_indices}
+        self.update()
 
     def set_active_indices(self, indices):
-        """直接根据琴键物理序号列表激活琴键"""
-        self.active_keys = [False] * 48
-        if indices:
-            for idx in indices:
-                if 0 <= idx < 48:
-                    self.active_keys[idx] = True
+        self.set_input_indices(())
+        selected = set(indices or ())
+        self._attacks = selected.difference(self.get_active_indices())
+        self.active_keys = [i in selected for i in range(48)]
+        self.extra_indices = selected.intersection((48, 49))
+        if self._attacks:
+            self._strength = 1.
+            animate(self, self._animation, 1., 0., 165, self._on_frame)
         self.update()
         self.notes_changed.emit()
+
+    def _on_frame(self, value):
+        self._strength = value
+        self.update()
 
     def get_active_notes(self):
-        return [self.key_info[i]['full_name'] for i in self.get_active_indices()]
+        return [NOTE_NAMES[i % 12] for i in self.get_active_indices()]
 
     def clear_all(self):
-        self.active_keys = [False] * 48
-        self.scale_pitch_classes = set()
-        self.update()
-        self.notes_changed.emit()
+        self.scale_pitch_classes.clear()
+        self.set_active_indices([])
+
+    def toggle_index(self, index):
+        if not 0 <= index <= 49:
+            return
+        selected = set(self.selected_indices())
+        selected.symmetric_difference_update((index,))
+        if index in selected:
+            self.key_pressed.emit(index)
+        self.set_active_indices(selected)
 
     def _get_key_rects(self):
-        w = self.width()
-        h = self.height()
-        white_w = w / float(self.num_white_keys)
-        black_w = white_w * 0.62
-        black_h = h * 0.60
-
-        white_rects = []
-        black_rects = []
-
-        w_idx = 0
+        if self._rects is not None:
+            return self._rects
+        w, h = self.width() / 28., self.height()
+        white, black = [], []
         for octave in range(4):
-            for i in range(7):
-                rx = w_idx * white_w
-                rect = QRectF(rx, 0, white_w, h)
-                abs_idx = octave * 12 + self.white_note_offsets[i]
-                white_rects.append((abs_idx, rect))
-                w_idx += 1
-
+            for pos, semi in enumerate(self.white_note_offsets):
+                white.append((12 * octave + semi, QRectF((7 * octave + pos) * w, 0, w, h)))
             for pos, semi in zip(self.black_positions, self.black_note_offsets):
-                rel_w_idx = octave * 7 + pos
-                rx = (rel_w_idx + 1) * white_w - (black_w / 2.0)
-                rect = QRectF(rx, 0, black_w, black_h)
-                abs_idx = octave * 12 + semi
-                black_rects.append((abs_idx, rect))
+                x = (7 * octave + pos + 1) * w
+                black.append((12 * octave + semi, QRectF(x - w * .311, 0, w * .622, h * .595)))
+        self._rects = white, black
+        return self._rects
 
-        return white_rects, black_rects
+    def resizeEvent(self, event):
+        self._rects = None
+        super().resizeEvent(event)
 
     def _hit_test(self, pos):
-        white_rects, black_rects = self._get_key_rects()
-        for abs_idx, rect in black_rects:
-            if rect.contains(pos):
-                return abs_idx
-        for abs_idx, rect in white_rects:
-            if rect.contains(pos):
-                return abs_idx
+        white, black = self._get_key_rects()
+        for group in (black, white):
+            for index, rect in group:
+                if rect.contains(QPointF(pos)):
+                    return index
         return -1
+
+    def set_linked_pitch(self, pitch):
+        self.linked_pitch = pitch
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-
-        white_rects, black_rects = self._get_key_rects()
-
-        w_chord_col = QColor(self.color_scheme.get('white_chord_color', '#38bdf8'))
-        b_chord_col = QColor(self.color_scheme.get('black_chord_color', '#ffffff'))
-        scale_col = QColor(self.color_scheme.get('scale_color', '#0ea5e9'))
-        both_accent_col = QColor(self.color_scheme.get('both_accent_color', '#f59e0b'))
-
-        # 判断黑键高亮色明亮度（用于自适应切换文字为纯黑或纯白）
-        b_lum = (b_chord_col.red() * 299 + b_chord_col.green() * 587 + b_chord_col.blue() * 114) / 1000
-        is_light_b = (b_lum > 130)
-
-        # 1. 绘制白键
-        for abs_idx, rect in white_rects:
-            is_chord = self.active_keys[abs_idx]
-            info = self.key_info[abs_idx]
-            is_scale = (info['pitch_class'] in self.scale_pitch_classes)
-            is_both = (is_chord and is_scale)
-            is_hover = (abs_idx == self.hover_key)
-
-            grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            if is_both:
-                # 调内核心和弦音：高亮渐变 + 优雅香槟金微轮廓
-                grad.setColorAt(0.0, w_chord_col)
-                grad.setColorAt(0.85, w_chord_col.darker(115))
-                grad.setColorAt(1.0, w_chord_col.darker(130))
-                pen_color = both_accent_col
-                pen_width = 1.6
-            elif is_chord:
-                # 离调和弦外音
-                grad.setColorAt(0.0, w_chord_col)
-                grad.setColorAt(1.0, w_chord_col.darker(115))
-                pen_color = w_chord_col.darker(110)
-                pen_width = 1.0
-            elif is_hover:
-                grad.setColorAt(0.0, QColor("#f1f5f9"))
-                grad.setColorAt(1.0, QColor("#cbd5e1"))
-                pen_color = QColor("#94a3b8")
-                pen_width = 1.0
-            else:
-                grad.setColorAt(0.0, QColor("#ffffff"))
-                grad.setColorAt(0.9, QColor("#f8fafc"))
-                grad.setColorAt(1.0, QColor("#e2e8f0"))
-                pen_color = QColor("#94a3b8")
-                pen_width = 1.0
-
-            painter.setPen(QPen(pen_color, pen_width))
-            painter.setBrush(QBrush(grad))
-            painter.drawRoundedRect(rect.adjusted(0.5, 0, -0.5, -1), 0, 0)
-
-            # 仅调式音标记：柔和半透明浅色弱光底衬
-            if is_scale and not is_chord:
+        c = theme(self)
+        selected = [QColor(self.color_scheme[k]) for k in ("white_chord_color", "black_chord_color")]
+        scale = QColor(self.color_scheme["scale_color"])
+        overlap = QColor(self.color_scheme["both_accent_color"])
+        painter.fillRect(self.rect(), QColor("#131B20"))
+        for black, group in enumerate(self._get_key_rects()):
+            for idx, r in group:
+                active = idx in self._input_keys if self.input_indices else self.active_keys[idx]
+                in_scale = idx % 12 in self.scale_pitch_classes
+                focus = self.hasFocus() and self.keyboard_navigation and self.cursor_key == idx
+                hover = idx == self.hover_key or idx == self.linked_pitch or focus
+                if black:
+                    shadow = r.adjusted(-1.5, 1, 1.5, 3.5)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor(5, 12, 15, 62))
+                    painter.drawRoundedRect(shadow, 4, 4)
+                rect = r.adjusted(.65, -3, -.65, -1)
+                base = QColor("#293039" if black else "#F6F5ED")
+                if active:
+                    base = mix(selected[black], "#FFFFFF",
+                               .23 * self._strength if idx in self._attacks else 0.)
+                elif hover:
+                    base = mix(base, selected[black], .38)
+                pressure = self.pressure if idx in self.sounding else 0.
+                if pressure:
+                    base = mix(base, c.gold, .7 * pressure)
+                depth = 3 if active else (7 if black else 5)
                 painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(QColor(scale_col.red(), scale_col.green(), scale_col.blue(), 35)))
-                painter.drawRect(rect.adjusted(1, rect.height() * 0.70, -1, -2))
-
-            # 音名标注
-            text_rect = QRectF(rect.x(), rect.height() - 30, rect.width(), 26)
-            if is_chord:
-                painter.setPen(QPen(QColor("#ffffff")))
-                painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
-            elif is_scale:
-                painter.setPen(QPen(scale_col.darker(110)))
-                painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
-            else:
-                painter.setPen(QPen(QColor("#64748b")))
-                painter.setFont(QFont("Segoe UI", 8))
-
-            note_text = info['name']
-            if info['name'] == 'C':
-                note_text = f"C{info['octave']}"
-            painter.drawText(text_rect, Qt.AlignCenter, note_text)
-
-        # 2. 绘制黑键
-        for abs_idx, rect in black_rects:
-            is_chord = self.active_keys[abs_idx]
-            info = self.key_info[abs_idx]
-            is_scale = (info['pitch_class'] in self.scale_pitch_classes)
-            is_both = (is_chord and is_scale)
-            is_hover = (abs_idx == self.hover_key)
-
-            grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            if is_both:
-                # 调内核心和弦音 (黑键)：高对比度高光发光 + 香槟金微轮廓
-                if is_light_b:
-                    grad.setColorAt(0.0, b_chord_col)
-                    grad.setColorAt(1.0, b_chord_col.darker(112))
+                painter.setBrush(base.darker(175 if black else 128))
+                painter.drawRoundedRect(rect, 3.5, 4.5)
+                face = rect.adjusted(0, 0, 0, -depth + 2 * pressure)
+                ramp = QLinearGradient(face.topLeft(), face.bottomLeft())
+                if black and not active:
+                    ramp.setColorAt(0, base.darker(160))
+                    ramp.setColorAt(.79, base)
+                    ramp.setColorAt(.97, base.lighter(122))
+                    ramp.setColorAt(1, base.lighter(153))
                 else:
-                    grad.setColorAt(0.0, b_chord_col.lighter(120))
-                    grad.setColorAt(1.0, b_chord_col)
-                pen_color = both_accent_col
-                pen_width = 1.8
-            elif is_chord:
-                # 离调和弦外音 (黑键)
-                if is_light_b:
-                    grad.setColorAt(0.0, b_chord_col)
-                    grad.setColorAt(1.0, b_chord_col.darker(115))
-                    pen_color = b_chord_col.darker(130)
+                    ramp.setColorAt(0, base.darker(115))
+                    ramp.setColorAt(.1, base.darker(103))
+                    ramp.setColorAt(.77, base)
+                    ramp.setColorAt(1, base.lighter(103))
+                painter.setBrush(ramp)
+                painter.drawRoundedRect(face, 3.5, 4.)
+                if active or hover or focus:
+                    painter.setBrush(Qt.NoBrush)
+                    edge = c.gold if focus else (overlap if in_scale and active else selected[black])
+                    painter.setPen(QPen(QColor(edge), 2 if focus else 1.2))
+                    painter.drawRoundedRect(face.adjusted(1, 0, -1, -1), 3, 3)
+                name = self.note_names[idx % 12]
+                text = name + (str(octave(idx, name)) if name == "C" else "")
+                size = max(9, min(13 if black else 15, int(rect.width() * (.53 if black else .47))))
+                ty = face.bottom() - (13 if black else min(23, self.height() * .112))
+                if active or hover:
+                    ink = contrast(base)
+                elif black:
+                    ink = QColor("#E2EFEE" if in_scale else "#BAC5CC")
                 else:
-                    grad.setColorAt(0.0, b_chord_col.lighter(120))
-                    grad.setColorAt(1.0, b_chord_col)
-                    pen_color = b_chord_col.lighter(140)
-                pen_width = 1.2
-            elif is_scale:
-                # 调式背景音 (黑键)：深色底 + 鲜明调式微光边框与弱光底衬
-                grad.setColorAt(0.0, QColor("#1e293b"))
-                grad.setColorAt(1.0, QColor("#0f172a"))
-                pen_color = scale_col
-                pen_width = 1.6
-            elif is_hover:
-                grad.setColorAt(0.0, QColor("#334155"))
-                grad.setColorAt(1.0, QColor("#1e293b"))
-                pen_color = QColor("#0f172a")
-                pen_width = 1.0
-            else:
-                grad.setColorAt(0.0, QColor("#1e293b"))
-                grad.setColorAt(1.0, QColor("#0f172a"))
-                pen_color = QColor("#020617")
-                pen_width = 1.0
-
-            painter.setPen(QPen(pen_color, pen_width))
-            painter.setBrush(QBrush(grad))
-            painter.drawRoundedRect(rect.adjusted(0.5, 0, -0.5, 0), 2, 2)
-
-            # 黑键调式背景音弱光底衬
-            if is_scale and not is_chord:
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(QColor(scale_col.red(), scale_col.green(), scale_col.blue(), 65)))
-                painter.drawRect(rect.adjusted(1, rect.height() * 0.65, -1, -1))
-
-            # 黑键音名文字
-            text_rect = QRectF(rect.x(), rect.height() - 22, rect.width(), 18)
-            clean_name = info['name'].split('/')[0]
-            if is_chord:
-                if is_light_b:
-                    painter.setPen(QPen(QColor("#0f172a")))
-                else:
-                    painter.setPen(QPen(QColor("#ffffff")))
-                painter.setFont(QFont("Segoe UI", 7, QFont.Bold))
-                painter.drawText(text_rect, Qt.AlignCenter, clean_name)
-            elif is_scale:
-                painter.setPen(QPen(scale_col.lighter(130)))
-                painter.setFont(QFont("Segoe UI", 7, QFont.Bold))
-                painter.drawText(text_rect, Qt.AlignCenter, clean_name)
+                    ink = QColor("#253B41" if in_scale or idx % 12 == 0 else "#5B6A70")
+                if not black or active or hover or in_scale:
+                    painter.setFont(font(size, QFont.DemiBold if active or idx % 12 == 0 else QFont.Normal))
+                    painter.setPen(ink)
+                    painter.drawText(QRectF(r.left()-1, ty-11, r.width()+2, 22), Qt.AlignCenter, text)
+                if in_scale:
+                    marker = overlap if active else scale
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(marker)
+                    cx = r.center().x()
+                    y = ty - size * .93 - (2 if black else 4)
+                    if active:
+                        painter.drawRoundedRect(QRectF(cx-4.5, y-1.8, 9, 3.6), 1.8, 1.8)
+                    else:
+                        painter.drawEllipse(QPointF(cx, y), 2.35, 2.35)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self.keyboard_navigation = False
             idx = self._hit_test(event.pos())
-            if 0 <= idx < 48:
-                self.is_mouse_down = True
-                self.active_keys[idx] = not self.active_keys[idx]
-                self.update()
-                self.notes_changed.emit()
-                if self.active_keys[idx]:
-                    self.key_pressed.emit(idx)
+            if idx >= 0:
+                self.cursor_key = idx
+                self.toggle_index(idx)
                 event.accept()
+                return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         idx = self._hit_test(event.pos())
         if idx != self.hover_key:
             self.hover_key = idx
+            self.pitch_hovered.emit(idx)
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         self.hover_key = -1
+        self.pitch_hovered.emit(-1)
         self.update()
         super().leaveEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        self.is_mouse_down = False
-        super().mouseReleaseEvent(event)
+    def focusInEvent(self, event):
+        self.keyboard_navigation = event.reason() != Qt.MouseFocusReason
+        if self.keyboard_navigation:
+            self.pitch_hovered.emit(self.cursor_key)
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self.pitch_hovered.emit(-1)
+        self.update()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        steps = {Qt.Key_Left: -1, Qt.Key_Right: 1, Qt.Key_Up: 12, Qt.Key_Down: -12}
+        if event.key() in steps:
+            self.cursor_key = max(0, min(47, self.cursor_key + steps[event.key()]))
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.toggle_index(self.cursor_key)
+        else:
+            return super().keyPressEvent(event)
+        self.keyboard_navigation = True
+        self.pitch_hovered.emit(self.cursor_key)
+        self.update()
+        event.accept()

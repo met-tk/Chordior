@@ -1,0 +1,4 @@
+# Tested with 64-bit CPython 3.7 on Windows.
+PyQt5==5.15.10
+numpy==1.21.6
+PyInstaller==5.13.2

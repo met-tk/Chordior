@@ -3,8 +3,6 @@ Theory Engine - 现代乐理核心引擎
 包含 12 平均律音名、全量调式音阶、基础与扩展和弦音计算、高精度和弦反向识别与结构解析。
 """
 
-import itertools
-
 NOTE_NAMES = ['C', 'C#/Db', 'D', 'D#/Eb', 'E', 'F', 'F#/Gb', 'G', 'G#/Ab', 'A', 'A#/Bb', 'B']
 CIRCLE_OF_FIFTHS = ['C', 'G', 'D', 'A', 'E', 'B', 'Gb/F#', 'Db', 'Ab', 'Eb', 'Bb', 'F']
 CIRCLE_RELATIVE_MINORS = ['A', 'E', 'B', 'F#', 'C#', 'G#', 'Eb/D#', 'Bb', 'F', 'C', 'G', 'D']
@@ -220,21 +218,19 @@ DEGREE_FUNCTIONS = {
 }
 
 
+_NOTE_ALIASES = {
+    alias.upper(): standard
+    for standard in NOTE_NAMES
+    for alias in (standard, *standard.split("/"), "/".join(reversed(standard.split("/"))))
+}
+_NOTE_ALIASES.update({"CB": "B", "B#": "C", "E#": "F", "FB": "E"})
+
+
 def normalize_note_name(name):
-    if not name:
+    if not isinstance(name, str):
         return ""
-    name = name.strip()
-    for standard in NOTE_NAMES:
-        parts = [p.upper() for p in standard.split('/')]
-        if name in parts or name == standard.upper():
-            return standard
-    flat_to_standard = {'DB': 'C#/Db', 'EB': 'D#/Eb', 'GB': 'F#/Gb', 'AB': 'G#/Ab', 'BB': 'A#/Bb'}
-    sharp_to_standard = {'C#': 'C#/Db', 'D#': 'D#/Eb', 'F#': 'F#/Gb', 'G#': 'G#/Ab', 'A#': 'A#/Bb'}
-    if name.upper() in flat_to_standard:
-        return flat_to_standard[name.upper()]
-    if name.upper() in sharp_to_standard:
-        return sharp_to_standard[name.upper()]
-    return name
+    name = name.strip().replace("♯", "#").replace("♭", "b")
+    return _NOTE_ALIASES.get(name.upper(), name)
 
 
 def note_name_to_pitch_class(note_str):
@@ -299,7 +295,7 @@ def analyze_chord_structure(p_indices):
         }
 
     if len(unique_pitch_classes) == 2:
-        span = abs(sorted_indices[1] - sorted_indices[0]) % 12
+        span = (unique_pitch_classes[1] - unique_pitch_classes[0]) % 12
         interval_desc = INTERVAL_NAMES.get(span, f"{span}半音")
         note2 = NOTE_NAMES[unique_pitch_classes[1]]
         return {

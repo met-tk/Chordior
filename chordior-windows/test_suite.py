@@ -1,13 +1,12 @@
 """
 自动化全面测试套件 (Test Suite)
-验证乐理引擎、0 延迟音频合成、MIDI 导出、预设库、UI 组件实例化、吉他品位交互与调式列表点击安全性。
+验证乐理引擎、采样播放、MIDI 导出、预设库、UI 组件实例化、吉他品位交互与调式列表点击安全性。
 """
 
-import os
-import sys
 import unittest
 import numpy as np
 
+from test_support import DesktopTestCase
 # 导入所有核心模块
 from theory_engine import (
     NOTE_NAMES, CHORD_TYPES, MODES, get_chord_notes,
@@ -17,18 +16,11 @@ from theory_engine import (
 from audio_synth import SynthEngine, notes_to_piano_indices
 from midi_utils import build_progression_midi, export_progression_as_text
 from presets_dialog import PROGRESSION_PRESETS
-from PyQt5.QtWidgets import QApplication, QListWidgetItem
+from PyQt5.QtWidgets import QListWidgetItem
 from PyQt5.QtCore import Qt
 
 
-class TestChordStudio(unittest.TestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        if not QApplication.instance():
-            cls.app = QApplication(sys.argv)
-        else:
-            cls.app = QApplication.instance()
+class TestChordStudio(DesktopTestCase):
 
     def test_01_theory_engine_chords(self):
         """测试基础与进阶和弦构成音计算"""
@@ -69,11 +61,10 @@ class TestChordStudio(unittest.TestCase):
         self.assertIn("G Maj", harmonics[4]['name'])
 
     def test_04_audio_synth_waveforms_and_low_latency(self):
-        """测试音频合成器 0 延迟单音与和弦 PCM 生成"""
+        """测试单音试听与和弦 PCM 生成"""
         synth = SynthEngine()
         settings = {'timbre': 'Grand Piano', 'mode': 'Simultaneous', 'volume': 0.85, 'octave_shift': 0}
 
-        # 0 延迟单音测试
         synth.play_single_key(12, settings)
 
         # 和弦渲染测试
@@ -114,7 +105,10 @@ class TestChordStudio(unittest.TestCase):
 
         win = ChordStudioMainWindow()
         self.assertIsNotNone(win)
-        self.assertEqual(win.left_tabs.count(), 2)
+        win.circle_toggle.click()
+        self.assertTrue(win.circle_widget.isHidden())
+        win.circle_toggle.click()
+        self.assertFalse(win.circle_widget.isHidden())
 
         win.clear_all_selection()
         # 模拟在吉他指板上点击 (第 1 弦第 0 品 E)

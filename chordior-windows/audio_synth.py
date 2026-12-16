@@ -1,18 +1,16 @@
-"""
-Audio Synth - Windows 原生 waveOut 工业级高保真音频合成与直通播放引擎
-支持 48 键全键盘、带黄金引力防漂移的声部平滑诱导 (Voice-Leading Guided)、开放声部 Drop-2 与和弦识别兼容、主和弦最低基准与实时八度移调。
-"""
+"""Chord voicing, recorded instruments and live keyboard input on Windows."""
 
 import ctypes
 import itertools
-import os
-import sys
-import threading
-import time
+import wave
+from collections import deque
+from functools import lru_cache
 import numpy as np
 
-from PyQt5.QtCore import QObject, QTimer
-from theory_engine import NOTE_NAMES, normalize_note_name, note_name_to_pitch_class
+from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
+from keyboard_audio import KeyboardAudio, looped_take
+from sample_bank import INSTRUMENTS, SAMPLE_RATE, SampleBank, layer_for
+from theory_engine import normalize_note_name, note_name_to_pitch_class
 
 try:
     winmm = ctypes.windll.winmm
@@ -38,11 +36,11 @@ WAVEHDR._fields_ = [
     ('lpData', ctypes.c_char_p),
     ('dwBufferLength', ctypes.c_ulong),
     ('dwBytesRecorded', ctypes.c_ulong),
-    ('dwUser', ctypes.c_ulong),
+    ('dwUser', ctypes.c_size_t),
     ('dwFlags', ctypes.c_ulong),
     ('dwLoops', ctypes.c_ulong),
     ('lpNext', ctypes.POINTER(WAVEHDR)),
-    ('reserved', ctypes.c_ulong)
+    ('reserved', ctypes.c_size_t)
 ]
 
 
@@ -53,9 +51,7 @@ class WaveOutChannel:
         self.sample_rate = sample_rate
         self.hWaveOut = ctypes.c_void_p()
         self.is_open = False
-        self.current_header = None
-        self.current_buffer = None
-        self._init_device()
+        self._queued = deque()
 
     def _init_device(self):
         if not winmm:
@@ -77,48 +73,41 @@ class WaveOutChannel:
 
     def play_pcm_bytes(self, stereo_bytes):
         """将立体声 PCM 字节流直接提交给 Windows 声卡播放"""
+        self.stop()
+        return self.queue_pcm_bytes(stereo_bytes)
+
+    def queue_pcm_bytes(self, stereo_bytes):
+        """Keep the header and its backing PCM alive until WinMM returns it."""
         if not self.is_open:
             self._init_device()
             if not self.is_open:
-                return
-
-        try:
-            winmm.waveOutReset(self.hWaveOut)
-            if self.current_header:
-                winmm.waveOutUnprepareHeader(self.hWaveOut, ctypes.byref(self.current_header), ctypes.sizeof(self.current_header))
-        except Exception:
-            pass
-
-        self.current_buffer = stereo_bytes
-        self.current_header = WAVEHDR()
-        self.current_header.lpData = self.current_buffer
-        self.current_header.dwBufferLength = len(self.current_buffer)
-        self.current_header.dwFlags = 0
-
-        winmm.waveOutPrepareHeader(self.hWaveOut, ctypes.byref(self.current_header), ctypes.sizeof(self.current_header))
-        winmm.waveOutWrite(self.hWaveOut, ctypes.byref(self.current_header), ctypes.sizeof(self.current_header))
+                return False
+        header = WAVEHDR(lpData=stereo_bytes, dwBufferLength=len(stereo_bytes))
+        address, size = ctypes.byref(header), ctypes.sizeof(header)
+        if winmm.waveOutPrepareHeader(self.hWaveOut, address, size):
+            self.close()
+            return False
+        self._queued.append((header, stereo_bytes))
+        if winmm.waveOutWrite(self.hWaveOut, address, size):
+            self.close()
+            return False
+        return True
 
     def stop(self):
-        if self.is_open:
-            try:
-                winmm.waveOutReset(self.hWaveOut)
-                if self.current_header:
-                    winmm.waveOutUnprepareHeader(self.hWaveOut, ctypes.byref(self.current_header), ctypes.sizeof(self.current_header))
-            except Exception:
-                pass
-            self.current_header = None
-            self.current_buffer = None
+        if self.is_open and self._queued:
+            if winmm.waveOutReset(self.hWaveOut):
+                return
+            while self._queued:
+                header = self._queued[0][0]
+                if winmm.waveOutUnprepareHeader(self.hWaveOut, ctypes.byref(header), ctypes.sizeof(header)):
+                    break
+                self._queued.popleft()
 
     def close(self):
         if self.is_open:
-            try:
-                winmm.waveOutReset(self.hWaveOut)
-                if self.current_header:
-                    winmm.waveOutUnprepareHeader(self.hWaveOut, ctypes.byref(self.current_header), ctypes.sizeof(self.current_header))
-                winmm.waveOutClose(self.hWaveOut)
-            except Exception:
-                pass
-            self.is_open = False
+            self.stop()
+            if not winmm.waveOutClose(self.hWaveOut):
+                self.is_open = False
 
 
 def notes_to_piano_indices(notes, scale_root=None, strategy="Voice-Leading Compact", previous_indices=None, open_voicing=False, step_count=0, contraction_interval=4):
@@ -146,9 +135,11 @@ def notes_to_piano_indices(notes, scale_root=None, strategy="Voice-Leading Compa
     result_indices = []
 
     # 1. 平滑声部诱导 (Voice-Leading Compact / Voice-Leading Guided)
-    if "Voice-Leading" in strategy or "Smooth Voice Leading" in strategy:
+    # Each extra voice multiplies the exhaustive search by four. Use the existing
+    # ascending voicing for selections larger than a seven-note chord.
+    if len(pcs) <= 7 and ("Voice-Leading" in strategy or "Smooth Voice Leading" in strategy):
         is_compact_strategy = ("Compact" in strategy)
-        is_contraction_step = is_compact_strategy and (step_count > 0 and step_count % contraction_interval == 0)
+        is_contraction_step = is_compact_strategy and (step_count > 0 and step_count % max(1, contraction_interval) == 0)
 
         candidates_pool = []
         for p in pcs:
@@ -289,233 +280,241 @@ def notes_to_piano_indices(notes, scale_root=None, strategy="Voice-Leading Compa
 
 
 class SynthEngine(QObject):
-    """基于 Windows waveOut 原生声卡直通的 48 键极速音频合成引擎 (支持实时八度移调)"""
+    """Shared recordings for previews, the timeline and live keyboard playing."""
+
+    notes_played = pyqtSignal(tuple)
+    error_occurred = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.sample_rate = 44100
-
-        self.num_channels = 16
-        self.channels = [WaveOutChannel(self.sample_rate) for _ in range(self.num_channels)]
+        self.sample_rate = SAMPLE_RATE
+        self.channels = [WaveOutChannel(self.sample_rate) for _ in range(16)]
         self.channel_idx = 0
+        self.bank = SampleBank()
+        self._input = KeyboardAudio()
+        self._input_pitches = set()
+        self._idle_audio = QTimer(self)
+        self._idle_audio.setSingleShot(True)
+        self._idle_audio.setInterval(5000)
+        self._idle_audio.timeout.connect(self._input.close)
+        # Reuse the unscaled take across volume, tempo and gate changes.
+        self._tone = lru_cache(maxsize=48)(self._load_tone)
+        self._closed = False
+        self._pending = deque()
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._play_next)
+        self._sequence_settings = None
+        self._route = None
 
-        self._pcm_cache = {}
-        self._precache_all_timbres()
+    @staticmethod
+    def pitch_to_frequency(absolute_index, octave_shift=0):
+        return 440 * 2 ** ((absolute_index - 33) / 12. + octave_shift)
 
-    def pitch_to_frequency(self, absolute_index, octave_shift=0):
-        """琴键 24 为中央 C4 (261.63 Hz)，支持实时八度移调"""
-        return 261.63 * (2.0 ** (((absolute_index - 24) / 12.0) + octave_shift))
+    def _load_tone(self, timbre, pitch, layer):
+        if timbre in INSTRUMENTS:
+            return self.bank.read(timbre, pitch + 36, layer)
+        # Keep a reference sine for pitch checks.
+        time = np.arange(4 * self.sample_rate) / self.sample_rate
+        tone = .16 * np.sin(2 * np.pi * self.pitch_to_frequency(pitch) * time)
+        tone[:220] *= np.linspace(0, 1, 220)
+        tone[-220:] *= np.linspace(1, 0, 220)
+        return tone.astype(np.float32)[:, None]
 
-    def generate_piano_tone(self, freq, duration=1.4, velocity=0.95):
-        fs = self.sample_rate
-        num_samples = int(fs * duration)
-        t = np.linspace(0, duration, num_samples, False)
+    def _mix(self, indices, settings):
+        timbre = settings.get("timbre", "Grand Piano")
+        velocity = max(1, min(127, int(settings.get("velocity", 84))))
+        layer = layer_for(timbre, velocity)
+        shift = 12 * int(settings.get("octave_shift", 0))
+        # Let the onset retain its dynamics and give every take a quiet release.
+        gate = max(20, min(4000, int(settings.get("duration_ms", 1650))))
+        release = 420 if timbre == "Synth Pad" else 340
+        frames = round((gate + release) * self.sample_rate / 1000)
+        chord = np.zeros((frames, 2), dtype=np.float32)
+        for index in indices:
+            take = self._tone(timbre, index + shift, layer)
+            length = min(frames, len(take))
+            chord[:length] += take[:length]
+        fade = round(release * self.sample_rate / 1000)
+        chord[-fade:] *= np.cos(np.linspace(0, np.pi / 2, fade, dtype=np.float32))[:, None] ** 2
+        gain = (velocity / 127.) ** .7 / np.sqrt(len(indices))
+        peak = float(np.max(np.abs(chord)))
+        chord *= min(gain, .95 / max(peak, .001))
+        return chord
 
-        harmonics = [
-            (1.0, 1.00, 2.6),
-            (2.0, 0.65, 3.6),
-            (3.0, 0.42, 4.8),
-            (4.0, 0.25, 6.0),
-            (5.0, 0.14, 7.5),
-            (6.0, 0.08, 9.0),
-            (7.0, 0.04, 11.0)
-        ]
+    def generate_single_tone(self, freq, duration=1.4, timbre="Grand Piano", velocity=.95):
+        """Mono rendering for callers that supply a frequency in Hz."""
+        pitch = 33 + 12 * np.log2(freq / 440.)
+        count = round(self.sample_rate * duration)
+        if count <= 0 or velocity <= 0:
+            return np.zeros(max(count, 0), dtype=np.float32)
+        settings = {"timbre": timbre, "velocity": round(velocity * 127),
+                    "duration_ms": round(duration * 1000) - (420 if timbre == "Synth Pad" else 340)}
+        audio = self._mix([pitch], settings).mean(axis=1)
+        if len(audio) < count:
+            return np.pad(audio, (0, count - len(audio)))
+        if len(audio) > count:
+            fade = min(count, 512)
+            audio[count - fade:count] *= np.linspace(1., 0., fade)
+        return audio[:count]
 
-        wave_arr = np.zeros(num_samples)
-        for mult, amp, decay in harmonics:
-            h_freq = freq * mult
-            if h_freq < fs / 2.1:
-                detune = 1.0 + 0.0006 * (mult - 1)
-                wave_arr += amp * np.sin(2 * np.pi * h_freq * detune * t) * np.exp(-decay * t)
+    @staticmethod
+    def _pcm(audio, volume):
+        return (audio * (32767 * max(0., min(1., volume)))).astype("<i2")
 
-        attack_len = min(int(fs * 0.005), num_samples)
-        if attack_len > 0:
-            wave_arr[:attack_len] *= np.linspace(0.0, 1.0, attack_len)
+    def _play(self, indices, settings):
+        volume = float(settings.get("volume", .85))
+        if self._closed or volume <= 0:
+            return
+        try:
+            stereo = self._mix(indices, settings)
+        except (OSError, EOFError, wave.Error):
+            self._cancel_sequence()
+            self.error_occurred.emit("无法读取乐器采样，请检查音源文件")
+            return
+        data = self._pcm(stereo, volume).tobytes()
+        if self.channels[self.channel_idx].play_pcm_bytes(data) is False:
+            self._cancel_sequence()
+            self._output_error()
+            return
+        self.channel_idx = (self.channel_idx + 1) % len(self.channels)
+        self.notes_played.emit(tuple(indices))
 
-        rel_len = min(int(fs * 0.04), num_samples)
-        if rel_len > 0:
-            wave_arr[-rel_len:] *= np.linspace(1.0, 0.0, rel_len)
+    def _output_error(self):
+        self.error_occurred.emit("无法播放，请检查 Windows 音频输出设备")
 
-        return wave_arr * velocity
+    def play_input_note(self, pitch, velocity, settings):
+        """Play a MIDI note at its actual velocity until release or natural decay."""
+        if self._closed or not 0 <= pitch <= 127:
+            return
+        volume = min(1., float(settings.get("volume", .85)))
+        if volume <= 0:
+            self.stop_input_notes()
+            return
+        if velocity <= 0:
+            self.release_input_note(pitch)
+            return
+        velocity = min(127, int(velocity))
+        timbre = settings.get("timbre", "Grand Piano")
+        shifted = max(0, min(127, pitch + 12 * int(settings.get("octave_shift", 0))))
+        try:
+            take = self._tone(timbre, shifted - 36, layer_for(timbre, velocity))
+        except (OSError, EOFError, wave.Error):
+            self.error_occurred.emit("无法读取乐器采样，请检查音源文件")
+            return
+        gain = .72 * volume * (velocity / 127.) ** .7
+        loop = 0
+        if timbre in ("Synth Pad", "Pure Sine"):
+            take, loop = looped_take(take, self.pitch_to_frequency(shifted - 36))
+        self._idle_audio.stop()
+        had_session = bool(self._input.handle)
+        if not self._input.start(pitch, take, gain, loop):
+            # A removed or reconfigured playback device invalidates the previous
+            # session. Reopen the default device once on the next key press.
+            self._input_pitches.clear()
+            if not had_session or not self._input.start(pitch, take, gain, loop):
+                self._output_error()
+                return
+        self._input_pitches.add(pitch)
+        self.notes_played.emit((pitch - 36,))
 
-    def generate_electric_piano_tone(self, freq, duration=1.4, velocity=0.95):
-        fs = self.sample_rate
-        num_samples = int(fs * duration)
-        t = np.linspace(0, duration, num_samples, False)
+    def release_input_note(self, pitch):
+        if pitch not in self._input_pitches:
+            return
+        self._input_pitches.discard(pitch)
+        self._input.release(pitch)
+        if not self._input_pitches:
+            self._idle_audio.start()
 
-        mod_index = 0.9 * np.exp(-4.5 * t)
-        fm_mod = mod_index * np.sin(2 * np.pi * (freq * 2.0) * t)
-        carrier = np.sin(2 * np.pi * freq * t + fm_mod)
+    def stop_input_notes(self):
+        self._input_pitches.clear()
+        self._input.stop()
+        if self._input.handle and not self._closed:
+            self._idle_audio.start()
 
-        sub_h = 0.35 * np.sin(2 * np.pi * (freq * 2.0) * t) * np.exp(-3.2 * t)
-        third_h = 0.15 * np.sin(2 * np.pi * (freq * 3.0) * t) * np.exp(-5.5 * t)
-
-        wave_arr = carrier * np.exp(-2.2 * t) + sub_h + third_h
-
-        attack_len = min(int(fs * 0.008), num_samples)
-        if attack_len > 0:
-            wave_arr[:attack_len] *= np.linspace(0.0, 1.0, attack_len)
-        rel_len = min(int(fs * 0.04), num_samples)
-        if rel_len > 0:
-            wave_arr[-rel_len:] *= np.linspace(1.0, 0.0, rel_len)
-
-        return wave_arr * velocity
-
-    def generate_synth_pad_tone(self, freq, duration=1.6, velocity=0.90):
-        fs = self.sample_rate
-        num_samples = int(fs * duration)
-        t = np.linspace(0, duration, num_samples, False)
-
-        detunes = [0.998, 1.000, 1.002]
-        wave_arr = np.zeros(num_samples)
-        for d in detunes:
-            wave_arr += (1.0 / len(detunes)) * (
-                0.7 * np.sin(2 * np.pi * freq * d * t) +
-                0.3 * np.sin(2 * np.pi * freq * 2 * d * t)
-            )
-
-        attack_len = min(int(fs * 0.10), num_samples // 3)
-        if attack_len > 0:
-            wave_arr[:attack_len] *= np.linspace(0.0, 1.0, attack_len)
-        decay_len = min(int(fs * 0.15), num_samples)
-        if decay_len > 0:
-            wave_arr[-decay_len:] *= np.linspace(1.0, 0.0, decay_len)
-
-        return wave_arr * velocity
-
-    def generate_pure_sine_tone(self, freq, duration=1.2, velocity=0.95):
-        fs = self.sample_rate
-        num_samples = int(fs * duration)
-        t = np.linspace(0, duration, num_samples, False)
-        wave_arr = np.sin(2 * np.pi * freq * t)
-
-        fade_len = min(int(fs * 0.01), num_samples // 4)
-        if fade_len > 0:
-            wave_arr[:fade_len] *= np.linspace(0.0, 1.0, fade_len)
-            wave_arr[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)
-        return wave_arr * velocity
-
-    def generate_single_tone(self, freq, duration=1.4, timbre="Grand Piano", velocity=0.95):
-        if timbre in ["Grand Piano", "Piano Sim", "Acoustic Piano"]:
-            return self.generate_piano_tone(freq, duration, velocity)
-        elif timbre in ["Electric Piano", "Rhodes", "EP"]:
-            return self.generate_electric_piano_tone(freq, duration, velocity)
-        elif timbre in ["Synth Pad", "Atmosphere"]:
-            return self.generate_synth_pad_tone(freq, duration, velocity)
-        else:
-            return self.generate_pure_sine_tone(freq, duration, velocity)
-
-    def _convert_pcm_to_stereo_bytes(self, mono_arr, volume=0.85):
-        max_val = np.max(np.abs(mono_arr))
-        if max_val > 0.001:
-            mono_arr = (mono_arr / max_val) * (32760.0 * max(0.1, min(1.0, volume)))
-
-        int16_mono = mono_arr.astype(np.int16)
-        stereo_bytes = np.column_stack((int16_mono, int16_mono)).tobytes()
-        return stereo_bytes
-
-    def _precache_all_timbres(self):
-        timbres = ["Grand Piano", "Electric Piano", "Synth Pad", "Pure Sine"]
-        for t_name in timbres:
-            dur = 1.6 if t_name == "Synth Pad" else 1.3
-            for abs_idx in range(48):
-                freq = self.pitch_to_frequency(abs_idx, octave_shift=0)
-                mono = self.generate_single_tone(freq, duration=dur, timbre=t_name, velocity=0.95)
-                self._pcm_cache[(t_name, abs_idx)] = self._convert_pcm_to_stereo_bytes(mono, volume=0.85)
-
-    def _get_next_channel(self):
-        ch = self.channels[self.channel_idx]
-        self.channel_idx = (self.channel_idx + 1) % self.num_channels
-        return ch
+    def _prepare(self, settings):
+        if self._closed:
+            return False
+        if float(settings.get("volume", .85)) <= 0:
+            self.stop()
+            return False
+        route = settings.get("timbre", "Grand Piano")
+        if self._route and self._route != route:
+            self._stop_previews()
+        self._route = route
+        return True
 
     def play_single_key(self, abs_idx, settings=None):
-        if settings is None:
-            settings = {}
+        settings = settings or {}
+        if self._prepare(settings):
+            self._play((abs_idx,), settings)
 
-        timbre = settings.get('timbre', 'Grand Piano')
-        vol = float(settings.get('volume', 0.85))
-        oct_shift = int(settings.get('octave_shift', 0))
+    def _cancel_sequence(self):
+        self._timer.stop()
+        self._pending.clear()
+        self._sequence_settings = None
 
-        if oct_shift == 0 and (timbre, abs_idx) in self._pcm_cache:
-            stereo_bytes = self._pcm_cache[(timbre, abs_idx)]
-        else:
-            freq = self.pitch_to_frequency(abs_idx, octave_shift=oct_shift)
-            mono = self.generate_single_tone(freq, duration=1.3, timbre=timbre)
-            stereo_bytes = self._convert_pcm_to_stereo_bytes(mono, volume=vol)
-
-        ch = self._get_next_channel()
-        ch.play_pcm_bytes(stereo_bytes)
+    def _play_next(self):
+        if self._pending:
+            index, duration = self._pending.popleft()
+            settings = self._sequence_settings
+            if duration is not None:
+                settings = dict(settings, duration_ms=duration)
+            self._play((index,), settings)
+        if not self._pending:
+            self._cancel_sequence()
 
     def play_chord(self, key_indices, settings):
-        if not key_indices:
+        self._cancel_sequence()
+        if not key_indices or not self._prepare(settings):
+            return
+        indices = sorted(key_indices)
+        mode = settings.get("mode", "Simultaneous")
+        if mode == "Simultaneous":
+            self._play(indices, settings)
             return
 
-        sorted_indices = sorted(key_indices)
-        timbre = settings.get('timbre', 'Grand Piano')
-        mode = settings.get('mode', 'Simultaneous')
-        pattern = settings.get('pattern', 'Up')
-        speed = float(settings.get('speed', 0.12))
-        vol = float(settings.get('volume', 0.85))
-        oct_shift = int(settings.get('octave_shift', 0))
-
-        note_sequence = list(sorted_indices)
-        if mode == 'Arpeggio':
-            if pattern == 'Down':
-                note_sequence = sorted_indices[::-1]
-            elif pattern == 'Up-Down':
-                if len(sorted_indices) > 1:
-                    note_sequence = sorted_indices + sorted_indices[-2:0:-1]
-
-        if mode == 'Simultaneous':
-            duration = 1.4
-            fs = self.sample_rate
-            mono_chord = np.zeros(int(fs * duration))
-            for idx in note_sequence:
-                freq = self.pitch_to_frequency(idx, octave_shift=oct_shift)
-                mono_chord += self.generate_single_tone(freq, duration=duration, timbre=timbre, velocity=0.92)
-
-            stereo_bytes = self._convert_pcm_to_stereo_bytes(mono_chord, volume=vol)
-            ch = self._get_next_channel()
-            ch.play_pcm_bytes(stereo_bytes)
-
-        elif mode == 'Pop Strum':
-            strum_gap_ms = 35
-            for i, idx in enumerate(note_sequence):
-                delay = int(i * strum_gap_ms)
-                if delay == 0:
-                    self.play_single_key(idx, settings)
-                else:
-                    QTimer.singleShot(delay, lambda target_idx=idx: self.play_single_key(target_idx, settings))
-
-        else:
-            arpeggio_gap_ms = max(50, int(speed * 1000))
-            for i, idx in enumerate(note_sequence):
-                delay = int(i * arpeggio_gap_ms)
-                if delay == 0:
-                    self.play_single_key(idx, settings)
-                else:
-                    QTimer.singleShot(delay, lambda target_idx=idx: self.play_single_key(target_idx, settings))
+        if mode == "Arpeggio":
+            pattern = settings.get("pattern", "Up")
+            if pattern == "Down":
+                indices.reverse()
+            elif pattern == "Up-Down":
+                indices.extend(indices[-2:0:-1])
+        gap = 35 if mode == "Pop Strum" else max(50, int(float(settings.get("speed", .12)) * 1000))
+        gate = settings.get("duration_ms")
+        for position, index in enumerate(indices):
+            remaining = None if gate is None else int(gate) - position * gap
+            if remaining is not None and remaining <= 0:
+                break
+            self._pending.append((index, remaining))
+        # Leave headroom when separately played notes overlap in the mixer.
+        self._sequence_settings = dict(settings)
+        self._sequence_settings["volume"] = float(settings.get("volume", .85)) / np.sqrt(len(indices))
+        self._timer.start(gap)
+        self._play_next()
 
     def render_chord_wave(self, key_indices, settings):
+        """Render mono PCM without playing on the device."""
         if not key_indices:
             return np.zeros(0, dtype=np.int16)
-        timbre = settings.get('timbre', 'Grand Piano')
-        oct_shift = int(settings.get('octave_shift', 0))
-        duration = 1.3
-        fs = self.sample_rate
-        mono_wave = np.zeros(int(fs * duration))
-        for idx in key_indices:
-            freq = self.pitch_to_frequency(idx, octave_shift=oct_shift)
-            mono_wave += self.generate_single_tone(freq, duration, timbre)
-        max_val = np.max(np.abs(mono_wave))
-        if max_val > 0.001:
-            mono_wave = (mono_wave / max_val) * 30000.0
-        return mono_wave.astype(np.int16)
+        return self._pcm(self._mix(key_indices, settings).mean(axis=1),
+                         float(settings.get("volume", .85)))
+
+    def _stop_previews(self):
+        self._cancel_sequence()
+        for channel in self.channels:
+            channel.stop()
+        self._route = None
 
     def stop(self):
-        for ch in self.channels:
-            ch.stop()
+        self._stop_previews()
+        self.stop_input_notes()
 
     def close(self):
-        for ch in self.channels:
-            ch.close()
+        self._closed = True
+        self._idle_audio.stop()
+        self.stop()
+        self._input.close()
+        self._tone.cache_clear()
+        for channel in self.channels:
+            channel.close()
